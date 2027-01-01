@@ -403,6 +403,15 @@
     #filterList label { display: block; padding: 4px; font-size: 13px; }
     .filter-note { color: #b45309; font-weight: 800; font-size: 13px; }
     @media print { .tools { display: none !important; } }
+    .tp-row { display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start; justify-content: center; margin-bottom: 18px; }
+    .tp { border-collapse: collapse; background: #fff; color: #000; font-size: 13px; font-weight: 800; min-width: 210px; }
+    .tp th, .tp td { border: 1px solid #333; padding: 3px 10px; text-align: center; }
+    .tp tbody tr:nth-child(even) { background: #b4c0e0; }
+    .tp tfoot td { background: #ffd966; }
+    .tp.blue th { background: #4f81bd; }
+    .tp.green th { background: #6aa07a; }
+    .tp.peach th { background: #f4c7a1; }
+    @media print { .tp { font-size: 10px; min-width: 150px; } .tp th, .tp td { padding: 1px 5px; } .tp-row { break-inside: avoid; } }
   </style>
   <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
 </head>
@@ -556,8 +565,10 @@
       <div class="filter-note"></div>
       <div class="no-print" data-html2canvas-ignore style="margin-bottom:12px; display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
         <label>السنة:</label><input type="number" id="archiveYear" value="2027" style="width:80px;" onchange="renderMonth()" />
-        <label>الشهر:</label><select id="monthSelect" onchange="renderMonth()"></select>
-        <button class="btn btn-success" onclick="exportYear()">📥 تنزيل إكسيل السنة</button>
+        <label>الفترة:</label><select id="monthSelect" onchange="renderMonth()"></select>
+        <span id="rangeBox" hidden>من <input type="date" id="rangeFrom" onchange="renderMonth()" /> إلى <input type="date" id="rangeTo" onchange="renderMonth()" /></span>
+        <button class="btn btn-success" onclick="exportView()">📥 تصدير المعروض Excel</button>
+        <button class="btn btn-success" onclick="exportYear()">📚 ملف السنة كامل</button>
         <label class="btn btn-primary" for="monthInput">📂 استيراد من إكسيل</label><input type="file" id="monthInput" accept=".xlsx,.xls" style="display:none;" />
         <button class="btn btn-dark" onclick="backupArchive()">💾 نسخة احتياطية</button>
         <label class="btn btn-dark" for="restoreInput">♻️ استرجاع</label><input type="file" id="restoreInput" accept=".json" style="display:none;" onchange="restoreArchive(this)" />
@@ -1026,7 +1037,7 @@
     // Export Excel Workbook (3 sheets)
     function exportExcel() {
       if (activeTab === "report5") return exportYearCharts();
-      if (activeTab === "report4") return exportYear();
+      if (activeTab === "report4") return exportView();
       const wb = XLSX.utils.book_new();
       const s1 = [["م", "المنتج", "الكود", "التركيز", "حجم الباتش", "عدد الباتشات", "الكمية (كيلو)", "خط الانتاج", "جامبو / مكيس"]];
       rows.forEach((r, i) => {
@@ -1175,59 +1186,220 @@
       return "أخرى";
     }
 
+    const pad = n => String(n).padStart(2, "0");
+    const dayMs = 86400000;
+    const sumList = l => l.reduce((t, v) => t + v, 0);
+
+    // months between two dates, clipped to them
+    function monthPeriods(from, to) {
+      const out = [];
+      let y = +from.slice(0, 4), m = +from.slice(5, 7);
+      const many = from.slice(0, 4) !== to.slice(0, 4);
+      while (`${y}-${pad(m)}` <= to.slice(0, 7) && out.length < 120) {
+        const key = `${y}-${pad(m)}`;
+        out.push({ key, label: MONTH_KEYS[m - 1] + (many ? ` ${y}` : ""), from: key + "-01" < from ? from : key + "-01", to: key + "-31" > to ? to : key + "-31" });
+        if (++m > 12) { m = 1; y++; }
+      }
+      return out;
+    }
+
+    // what tab 4 shows: one month, a whole year, or any date range
+    function reportData() {
+      const year = +document.getElementById("archiveYear").value || 2027;
+      const mode = document.getElementById("monthSelect").value;
+      let from = `${year}-01-01`, to = `${year}-12-31`, title = `تقرير التصنيع السنوي ${year}`;
+      if (mode === "range") {
+        const f = document.getElementById("rangeFrom"), t = document.getElementById("rangeTo");
+        if (!f.value) f.value = from;
+        if (!t.value) t.value = to;
+        [from, to] = [f.value, t.value].sort();
+        title = `إنتاج من ${from} إلى ${to}`;
+      } else if (mode !== "all") {
+        const m = +mode;
+        from = `${year}-${pad(m + 1)}-01`;
+        to = `${year}-${pad(m + 1)}-${new Date(Date.UTC(year, m + 1, 0)).getUTCDate()}`;
+        title = `إنتاج شهر ${MONTHS[MONTH_KEYS[m].toLowerCase()]} ${year}`;
+      }
+      const start = Date.parse(from), span = (Date.parse(to) - start) / dayMs + 1;
+      const byDay = mode !== "all" && span <= 31;
+      const cols = byDay ? Array.from({ length: span }, (_, i) => {
+        const d = new Date(start + i * dayMs);
+        return { key: d.toISOString().slice(0, 10), label: mode === "range" ? `${d.getUTCDate()}/${d.getUTCMonth() + 1}` : d.getUTCDate(), friday: d.getUTCDay() === 5 };
+      }) : monthPeriods(from, to);
+
+      const archive = loadArchive(), data = {};
+      const dates = Object.keys(archive).filter(d => d >= from && d <= to);
+      ["feed", "sales"].forEach(sec => {
+        const map = new Map(CATALOG[sec].map(([code, name]) => [code, { code, name, section: sec, days: {} }]));
+        dates.forEach(d => archive[d].filter(x => x.section === sec).forEach(x => {
+          if (!map.has(x.code)) map.set(x.code, { code: x.code, name: x.name, section: sec, days: {} });
+          const k = byDay ? d : d.slice(0, 7), days = map.get(x.code).days;
+          days[k] = (days[k] || 0) + x.qty;
+        }));
+        data[sec] = [...map.values()].filter(x => inFilter(`${sec}|${x.code}`))
+          .map(x => ({ ...x, total: sumList(Object.values(x.days)) }));
+      });
+      return { title, cols, data, from, to, mode, year };
+    }
+
+    // the "Total Production" tables, in tons
+    function summaryData(from, to, filtered) {
+      const archive = loadArchive(), cats = {};
+      const months = monthPeriods(from, to).map(p => {
+        let feed = 0, sales = 0;
+        Object.keys(archive).filter(d => d >= p.from && d <= p.to).forEach(d => archive[d].forEach(x => {
+          if (filtered && !inFilter(`${x.section}|${x.code}`)) return;
+          if (x.section === "sales") sales += x.qty; else feed += x.qty;
+          const k = monthCategory(x);
+          cats[k] = (cats[k] || 0) + x.qty / 1000;
+        }));
+        return { label: p.label, feed: feed / 1000, sales: sales / 1000, total: (feed + sales) / 1000 };
+      });
+      const c = k => cats[k] || 0;
+      const premix = [...CATS.filter(k => k !== "أخرى" || c(k)), "Sales"].map(k => [k, c(k)]);
+      const plants = [["FM1", c("Layer Premix 2.5%") + c("Breeder Premix 2.5%") + c("Breeder Layer Premix 2.5%") + c("GP Premix 2.5%") + c("أخرى")],
+        ["FM2", c("Broiler Premix 2.5%")], ["Sale's", c("Sales")], ["Premix", c("V&M Pre-Premix")]];
+      const total = k => sumList(months.map(m => m[k]));
+      return { months, premix, plants, feed: total("feed"), sales: total("sales"), total: total("total") };
+    }
+
+    const share = (a, b) => b ? a / b : 0;
+
+    function summaryTables(s) {
+      const t0 = v => fmtNum(v, 0), t1 = v => fmtNum(v, 1), pc = (v, d = 0) => (v * 100).toFixed(d) + "%";
+      const table = (cls, head, body, foot) => `<table class="tp ${cls}"><thead>${head}</thead><tbody>${body}</tbody><tfoot>${foot}</tfoot></table>`;
+      const month = (cls, name, key, f, pct) => table(cls, `<tr><th colspan="${pct ? 3 : 2}">${name}</th></tr>`,
+        s.months.map(m => `<tr><td>${m.label}</td><td>${f(m[key])}</td>${pct ? `<td>${pc(share(m[key], m.total))}</td>` : ""}</tr>`).join(""),
+        `<tr><td>Total</td><td>${t0(s[key])}</td>${pct ? "<td></td>" : ""}</tr>`);
+      const list = (cls, h1, h2, rows, d) => {
+        const all = sumList(rows.map(r => r[1]));
+        return table(cls, `<tr><th>${h1}</th><th>${h2}</th><th>%</th></tr>`,
+          rows.map(r => `<tr><td>${r[0]}</td><td>${t0(r[1])}</td><td>${pc(share(r[1], all), d)}</td></tr>`).join(""),
+          `<tr><td>Total</td><td>${t0(all)}</td><td>100%</td></tr>`);
+      };
+      return `<div class="tp-row">${month("blue", "Total Production", "total", t0)}${month("green", "Feed Mill", "feed", t0, true)}${month("peach", "Commercial", "sales", t1, true)}</div>`
+        + `<div class="tp-row">${list("blue", "Premix", "Production", s.premix, 1)}${list("green", "Production For", "Qty", s.plants, 0)}</div>`;
+    }
+
     // the monthly sheet itself, filled from the archive
     function renderMonth() {
-      const year = +document.getElementById("archiveYear").value;
-      const whole = document.getElementById("monthSelect").value === "all";
-      const mi = whole ? 0 : +document.getElementById("monthSelect").value;
-      let data, nd;
-      if (whole) {
-        // product x month
-        const archive = loadArchive(), months = MONTH_KEYS.map((_, m) => monthRows(archive, year, m));
-        data = {};
-        ["feed", "sales"].forEach(sec => {
-          const map = new Map();
-          months.forEach((m, i) => m[sec].forEach(x => {
-            if (!map.has(x.code)) map.set(x.code, { code: x.code, name: x.name, section: sec, days: {} });
-            const q = Object.values(x.days).reduce((t, v) => t + v, 0);
-            if (q) map.get(x.code).days[i + 1] = q;
-          }));
-          data[sec] = [...map.values()];
-        });
-        nd = 12;
-      } else {
-        data = monthRows(loadArchive(), year, mi);
-        nd = new Date(Date.UTC(year, mi + 1, 0)).getUTCDate();
-      }
-      ["feed", "sales"].forEach(sec => data[sec] = data[sec].filter(x => inFilter(`${sec}|${x.code}`)));
-      const days = Array.from({ length: nd }, (_, i) => i + 1);
-      const total = x => Object.values(x.days).reduce((t, v) => t + v, 0);
-      const sumOf = l => l.reduce((t, x) => t + total(x), 0);
-      const n = v => v ? fmtNum(v) : "";
-      const eq = v => fmtNum(v * 40 / 1000, 2);
-      const esc = v => String(v).replace(/&/g, "&amp;").replace(/</g, "&lt;");
-      const friday = d => !whole && new Date(Date.UTC(year, mi, d)).getUTCDay() === 5 ? ' class="fri"' : "";
-      document.getElementById("r4-title").textContent = whole ? `تقرير التصنيع السنوي ${year}` : `إنتاج شهر ${MONTHS[MONTH_KEYS[mi].toLowerCase()]} ${year}`;
+      document.getElementById("rangeBox").hidden = document.getElementById("monthSelect").value !== "range";
+      const v = reportData();
+      const n = q => q ? fmtNum(q) : "";
+      const eq = q => fmtNum(q * 40 / 1000, 2);
+      const esc = t => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+      const fri = c => c.friday ? ' class="fri"' : "";
+      document.getElementById("r4-title").textContent = v.title;
 
       let html = "";
       [["feed", "FEED MILL"], ["sales", "Commercial"]].forEach(([sec, title]) => {
-        const list = data[sec];
+        const list = v.data[sec], q = sumList(list.map(x => x.total));
         html += `<h3>${title}</h3><div class="sheet-wrap"><table class="sheet"><thead><tr><th class="c">Code</th><th class="p">Product</th>`
-          + days.map(d => `<th${friday(d)}>${whole ? MONTH_KEYS[d - 1] : d}</th>`).join("") + `<th class="t">Total</th><th class="t">eq ton of feed</th></tr></thead><tbody>`;
-        list.forEach(x => {
-          const q = total(x);
-          html += `<tr><td class="c">${esc(x.code)}</td><td class="p">${esc(x.name)}</td>` + days.map(d => `<td${friday(d)}>${n(x.days[d])}</td>`).join("") + `<td class="t">${fmtNum(q)}</td><td class="t">${eq(q)}</td></tr>`;
-        });
-        const q = sumOf(list);
-        html += `<tr class="sum"><td colspan="2">Total</td>` + days.map(d => `<td>${n(list.reduce((t, x) => t + (x.days[d] || 0), 0))}</td>`).join("") + `<td>${fmtNum(q)}</td><td>${eq(q)}</td></tr></tbody></table></div>`;
+          + v.cols.map(c => `<th${fri(c)}>${c.label}</th>`).join("") + `<th class="t">Total</th><th class="t">eq ton of feed</th></tr></thead><tbody>`
+          + list.map(x => `<tr><td class="c">${esc(x.code)}</td><td class="p">${esc(x.name)}</td>` + v.cols.map(c => `<td${fri(c)}>${n(x.days[c.key])}</td>`).join("") + `<td class="t">${fmtNum(x.total)}</td><td class="t">${eq(x.total)}</td></tr>`).join("")
+          + `<tr class="sum"><td colspan="2">Total</td>` + v.cols.map(c => `<td>${n(sumList(list.map(x => x.days[c.key] || 0)))}</td>`).join("") + `<td>${fmtNum(q)}</td><td>${eq(q)}</td></tr></tbody></table></div>`;
       });
 
-      const feed = sumOf(data.feed), sales = sumOf(data.sales), all = feed + sales;
-      const lines = CATS.map(k => [k, sumOf(data.feed.filter(x => monthCategory(x) === k))]).filter(l => l[1]);
-      lines.push(["Sales", sales], ["Total Production", all]);
-      html += `<table class="sheet summary"><thead><tr><th>production</th><th>kg</th><th>eq ton of feed</th><th>%</th></tr></thead><tbody>`
-        + lines.map(([k, q], i) => `<tr${i === lines.length - 1 ? ' class="sum"' : ""}><td>${k}</td><td>${fmtNum(q)}</td><td>${eq(q)}</td><td>${all ? (q / all * 100).toFixed(2) : "0.00"}%</td></tr>`).join("") + `</tbody></table>`;
+      // tables follow the year, or the chosen range
+      const s = v.mode === "range" ? summaryData(v.from, v.to, true) : summaryData(`${v.year}-01-01`, `${v.year}-12-31`, true);
+      html += `<h3>Total Production (Ton) ${v.mode === "range" ? `${v.from} → ${v.to}` : v.year}</h3>` + summaryTables(s);
       document.getElementById("r4-body").innerHTML = html;
+    }
+
+    function addSummarySheet(wb, s) {
+      const ws = wb.addWorksheet("Total Production");
+      const thin = { style: "thin" }, box = { top: thin, left: thin, bottom: thin, right: thin };
+      const put = (r, c, value, color, fmt) => {
+        const cell = ws.getCell(r, c);
+        cell.value = value; cell.border = box; cell.alignment = { horizontal: "center" };
+        cell.font = { name: "Arial", size: 11, bold: true };
+        if (color) cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: color } };
+        if (fmt) cell.numFmt = fmt;
+      };
+      [2, 3, 4, 5, 6, 7, 8, 9, 10].forEach(c => ws.getColumn(c).width = c === 2 ? 28 : 16);
+      const n = s.months.length, last = 2 + n, tot = last + 1;
+      [[2, "Total Production", "total", "FF4F81BD", false], [5, "Feed Mill", "feed", "FF6AA07A", true], [8, "Commercial", "sales", "FFF4C7A1", true]].forEach(([c, name, key, color, pct]) => {
+        put(2, c, name, color); put(2, c + 1, null, color);
+        ws.mergeCells(2, c, 2, c + 1);
+        s.months.forEach((m, i) => {
+          const r = 3 + i, stripe = i % 2 ? "FFB4C0E0" : null;
+          put(r, c, m.label, stripe); put(r, c + 1, m[key], stripe, key === "sales" ? "0.0" : "0");
+          if (pct) put(r, c + 2, share(m[key], m.total), null, "0%");
+        });
+        const L = ws.getColumn(c + 1).letter;
+        put(tot, c, "Total", "FFFFD966"); put(tot, c + 1, { formula: `SUM(${L}3:${L}${last})`, result: s[key] }, "FFFFD966", "0");
+      });
+      let r = tot + 3;
+      [["Premix", "Production", s.premix, "0.0%"], ["Production For", "Qty", s.plants, "0%"]].forEach(([h1, h2, rows, fmt]) => {
+        [h1, h2, "%"].forEach((h, i) => put(r, 2 + i, h, "FFD9D9D9"));
+        const first = r + 1, end = r + rows.length, all = sumList(rows.map(x => x[1]));
+        rows.forEach((x, i) => {
+          put(first + i, 2, x[0]); put(first + i, 3, x[1], null, "0");
+          put(first + i, 4, { formula: `IF(C${end + 1}=0,0,C${first + i}/C${end + 1})`, result: share(x[1], all) }, null, fmt);
+        });
+        put(end + 1, 2, "Total", "FFFFD966"); put(end + 1, 3, { formula: `SUM(C${first}:C${end})`, result: all }, "FFFFD966", "0"); put(end + 1, 4, all ? 1 : 0, "FFFFD966", "0%");
+        r = end + 3;
+      });
+    }
+
+    // Excel of exactly what is on screen (period + filter)
+    function buildViewBook(ExcelJS) {
+      const v = reportData(), wb = new ExcelJS.Workbook();
+      wb.calcProperties.fullCalcOnLoad = true;
+      const ws = wb.addWorksheet("Report", { views: [{ state: "frozen", xSplit: 2 }] });
+      const tc = v.cols.length + 3, eqc = tc + 1;
+      const L = c => ws.getColumn(c).letter;
+      const thin = { style: "thin" }, box = { top: thin, left: thin, bottom: thin, right: thin };
+      const style = (r, color, bold) => {
+        for (let c = 1; c <= eqc; c++) {
+          const cell = ws.getCell(r, c);
+          cell.border = box;
+          cell.font = { name: "Arial", size: 10, bold: bold || c > 2 };
+          if (color) cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: color } };
+        }
+      };
+      ws.getColumn(1).width = 12; ws.getColumn(2).width = 44;
+      for (let c = 3; c < tc; c++) ws.getColumn(c).width = 10;
+      ws.getColumn(tc).width = 14; ws.getColumn(eqc).width = 16;
+      ws.getCell(1, 1).value = v.title; ws.getCell(1, 1).font = { name: "Arial", size: 14, bold: true };
+      ws.getCell(2, 1).value = picked.size ? document.querySelector(".filter-note").textContent : "كل الأصناف";
+      let r = 4;
+      const totals = [];
+      [["feed", "FEED MILL"], ["sales", "Commercial"]].forEach(([sec, title]) => {
+        ws.getCell(r, 1).value = title; ws.getCell(r, 1).font = { name: "Arial", size: 12, bold: true }; r++;
+        ["Code", "Product", ...v.cols.map(c => c.label), "Total", "eq ton of feed"].forEach((h, i) => ws.getCell(r, i + 1).value = h);
+        style(r, "FFDCE6F1", true); r++;
+        const first = r, list = v.data[sec];
+        list.forEach(x => {
+          ws.getCell(r, 1).value = x.code; ws.getCell(r, 2).value = x.name;
+          v.cols.forEach((c, i) => { if (x.days[c.key]) ws.getCell(r, i + 3).value = x.days[c.key]; });
+          ws.getCell(r, tc).value = { formula: `SUM(C${r}:${L(tc - 1)}${r})`, result: x.total };
+          ws.getCell(r, eqc).value = { formula: `${L(tc)}${r}*40/1000`, result: x.total * 40 / 1000 };
+          style(r); r++;
+        });
+        const q = sumList(list.map(x => x.total));
+        ws.getCell(r, 1).value = "Total";
+        for (let c = 3; c <= eqc; c++) {
+          const result = c === tc ? q : c === eqc ? q * 40 / 1000 : sumList(list.map(x => x.days[v.cols[c - 3].key] || 0));
+          ws.getCell(r, c).value = list.length ? { formula: `SUM(${L(c)}${first}:${L(c)}${r - 1})`, result } : 0;
+        }
+        style(r, "FFFFF2CC", true);
+        totals.push([`${L(tc)}${r}`, q]);
+        r += 2;
+      });
+      ws.getCell(r, 1).value = "Total Production";
+      ws.getCell(r, tc).value = { formula: `${totals[0][0]}+${totals[1][0]}`, result: totals[0][1] + totals[1][1] };
+      style(r, "FFE2EFDA", true);
+      addSummarySheet(wb, v.mode === "range" ? summaryData(v.from, v.to, true) : summaryData(`${v.year}-01-01`, `${v.year}-12-31`, true));
+      return wb;
+    }
+
+    async function exportView() {
+      if (typeof ExcelJS === "undefined") { alert("يلزم اتصال بالإنترنت لتحميل أداة الإكسيل."); return; }
+      const v = reportData();
+      const name = v.mode === "all" ? v.year : `${v.from}_${v.to}`;
+      const buf = await buildViewBook(ExcelJS).xlsx.writeBuffer();
+      downloadBlob(buf, `Premix_${name}${picked.size ? "_filtered" : ""}.xlsx`, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
     }
 
     // old workbook -> archive days
@@ -1496,21 +1668,7 @@
         totals.push({ key, feed: subtotal.feed, sales: subtotal.sales });
       });
 
-      const tp = wb.addWorksheet("Total Production");
-      [14, 18, 18, 18].forEach((w, i) => tp.getColumn(i + 1).width = w);
-      ["Month", "Feed Mill (ton)", "Commercial (ton)", "Total (ton)"].forEach((v, i) => { const c = tp.getCell(1, i + 1); c.value = v; style(c, true, "FFDCE6F1"); });
-      totals.forEach((t, i) => {
-        const r = i + 2;
-        tp.getCell(r, 1).value = t.key;
-        tp.getCell(r, 2).value = { formula: `${t.key}!${t.feed.ref}/1000`, result: t.feed.qty / 1000 };
-        tp.getCell(r, 3).value = { formula: `${t.key}!${t.sales.ref}/1000`, result: t.sales.qty / 1000 };
-        tp.getCell(r, 4).value = { formula: `B${r}+C${r}`, result: (t.feed.qty + t.sales.qty) / 1000 };
-        for (let c = 1; c <= 4; c++) style(tp.getCell(r, c));
-      });
-      tp.getCell(14, 1).value = "Total";
-      const fq = sum(totals.map(t => t.feed.qty)) / 1000, sq = sum(totals.map(t => t.sales.qty)) / 1000;
-      [["B", fq], ["C", sq], ["D", fq + sq]].forEach(([L, v]) => tp.getCell(`${L}14`).value = { formula: `SUM(${L}2:${L}13)`, result: v });
-      for (let c = 1; c <= 4; c++) style(tp.getCell(14, c), true, "FFFFF2CC");
+      addSummarySheet(wb, summaryData(`${year}-01-01`, `${year}-12-31`, false));
       wb.eachSheet(ws => ws.eachRow(row => row.eachCell(cell => {
         const v = cell.value;
         if (typeof v === "number" || (v && v.formula)) cell.font = { name: "Arial", size: 10, ...cell.font, bold: true };
@@ -1586,20 +1744,22 @@
       try {
         const a0 = loadArchive(), meta0 = readJSON(DAYS_KEY, {});
         const sent = readJSON(DIRTY_KEY, []).map(d => ({ date: d, t: (meta0[d] || {}).t || 1, e: a0[d] || null, r: (meta0[d] || {}).r || null }));
-        const res = await (await fetch(cfg.url, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify({ key: cfg.key, records: sent }) })).json();
+        const res = await (await fetch(cfg.url, { method: "POST", signal: AbortSignal.timeout(25000), headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify({ key: cfg.key, records: sent }) })).json();
         if (!res.ok) throw new Error(res.error);
         const a = loadArchive(), meta = readJSON(DAYS_KEY, {});
-        let changedLive = false;
+        let changedLive = false, applied = 0;
         res.records.forEach(x => {
           if (meta[x.date] && meta[x.date].t >= x.t) return;
           if (x.e) a[x.date] = x.e; else delete a[x.date];
           meta[x.date] = { t: x.t, r: x.r };
+          applied++;
           if (x.date === liveDate) changedLive = true;
         });
         const done = new Set(sent.filter(x => ((meta[x.date] || {}).t || 1) <= x.t).map(x => x.date));
         writeJSON(ARCHIVE_KEY, a); writeJSON(DAYS_KEY, meta);
         writeJSON(DIRTY_KEY, readJSON(DIRTY_KEY, []).filter(d => !done.has(d)));
-        refreshArchiveUI();
+        if (applied) refreshArchiveUI();
+        if (applied && activeTab === "report5") renderYear();
         if (changedLive) openDay(liveDate);
         syncStatus(`✅ تمت المزامنة ${new Date().toLocaleTimeString("ar-EG")}`);
       } catch (e) {
@@ -1759,12 +1919,16 @@
     // Initialize with sample data from uploaded Excel
     rows = mergeAndNormalize(SAMPLE_DATA);
     renderAll();
-    document.getElementById("monthSelect").innerHTML = MONTH_KEYS.map((k, i) => `<option value="${i}">${MONTHS[k.toLowerCase()]}</option>`).join("") + `<option value="all">السنة كلها</option>`;
+    document.getElementById("monthSelect").innerHTML = MONTH_KEYS.map((k, i) => `<option value="${i}">${MONTHS[k.toLowerCase()]}</option>`).join("") + `<option value="all">السنة كلها</option><option value="range">من تاريخ إلى تاريخ</option>`;
     const lastDay = Object.keys(loadArchive()).sort().pop();
     if (lastDay) { document.getElementById("archiveYear").value = lastDay.slice(0, 4); document.getElementById("monthSelect").value = +lastDay.slice(5, 7) - 1; }
     refreshArchiveUI();
     if (lastDay) openDay(lastDay);
     if (readJSON(SYNC_KEY, null)) syncNow();
+    // keep in step with the sheet: every 30 seconds, and when the page or network comes back
+    setInterval(() => { if (!document.hidden) syncNow(); }, 30000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) syncNow(); });
+    window.addEventListener("online", () => syncNow());
   </script>
 </body>
 </html>
